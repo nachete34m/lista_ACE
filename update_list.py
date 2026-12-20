@@ -20,14 +20,14 @@ def clean_id(raw):
     raw = raw.split("&")[0].split()[0] if raw else ""
     return raw
 
-def parse_message_text(text):
+def parse_text(text):
     updates = {}
     lines = [l.strip() for l in text.split("\n") if l.strip()]
+
+    # 1) Bloques M3U completos (#EXTINF + URL)
     i = 0
     while i < len(lines):
         line = lines[i]
-
-        # 1) Formato M3U completo (#EXTINF + URL)
         if line.startswith("#EXTINF") and "," in line:
             name = line.rsplit(",", 1)[-1].strip()
             group_m = re.search(r'group-title="([^"]*)"', line)
@@ -36,12 +36,12 @@ def parse_message_text(text):
 
             raw_id = None
             if i + 1 < len(lines):
-                candidate = clean_id(lines[i + 1])
-                if "acestream://" in lines[i+1] or "id=" in lines[i+1] or ID_PATTERN.match(candidate):
-                    raw_id = candidate
+                cand = clean_id(lines[i + 1])
+                if ID_PATTERN.match(cand):
+                    raw_id = cand
                     i += 1
 
-            if raw_id and ID_PATTERN.match(raw_id):
+            if raw_id:
                 updates[name] = {
                     "id": raw_id,
                     "group": group_m.group(1) if group_m else None,
@@ -49,32 +49,26 @@ def parse_message_text(text):
                     "tvg_id": tvg_m.group(1) if tvg_m else None,
                     "raw_extinf": line,
                 }
-            i += 1
-            continue
-
-        # 2) Formato con | (une si el ID cayó en la línea siguiente)
-        if "|" in line:
-            combined = line
-            if combined.endswith("|") and i + 1 < len(lines):
-                combined += " " + lines[i + 1]
-                i += 1
-
-            parts = [p.strip() for p in combined.split("|")]
-            name = parts[0]
-            raw_id = clean_id(parts[1]) if len(parts) > 1 else ""
-            group = parts[2] if len(parts) > 2 and parts[2] else None
-            logo = parts[3] if len(parts) > 3 and parts[3] else None
-            tvg_id = parts[4] if len(parts) > 4 and parts[4] else None
-
-            if name and ID_PATTERN.match(raw_id):
-                updates[name] = {
-                    "id": raw_id,
-                    "group": group,
-                    "logo": logo,
-                    "tvg_id": tvg_id,
-                    "raw_extinf": None,
-                }
         i += 1
+
+    # 2) Formato Nombre | ID (aunque haya saltos de línea después del |)
+    for m in re.finditer(
+        r"([^|\n]+?)\s*\|\s*(?:acestream://)?(?:https?://[^\s|]*?id=)?([0-9a-fA-F]{40})",
+        text
+    ):
+        name = m.group(1).strip()
+        raw_id = m.group(2).strip()
+        if not name or name.startswith("#EXTINF"):
+            continue
+        if name not in updates:
+            updates[name] = {
+                "id": raw_id,
+                "group": None,
+                "logo": None,
+                "tvg_id": None,
+                "raw_extinf": None,
+            }
+
     return updates
 
 def fetch_updates():
@@ -83,10 +77,12 @@ def fetch_updates():
     soup = BeautifulSoup(r.text, "html.parser")
 
     updates = {}
-    # Al recorrer en orden, el mensaje más reciente sobrescribe al anterior
     for div in soup.select(".tgme_widget_message_text"):
-        text = div.get_text(separator="\n").strip()
-        updates.update(parse_message_text(text))
+        # Cambiamos solo los saltos reales (<br>) por \n, sin romper los enlaces <a>
+        for br in div.find_all("br"):
+            br.replace_with("\n")
+        text = div.get_text(separator="").strip()
+        updates.update(parse_text(text))
     return updates
 
 def update_url(url_line, new_id):
@@ -129,6 +125,8 @@ def build_extinf(name, group=DEFAULT_GROUP, logo=None, tvg_id=None):
 def main():
     updates = fetch_updates()
     print(f"IDs encontrados en Telegram: {len(updates)}")
+    for k, v in updates.items():
+        print(f"  -> {k} : {v['id']}")
 
     with open(M3U_FILE, "r", encoding="utf-8") as f:
         lines = f.readlines()
@@ -155,6 +153,9 @@ def main():
                 continue
         new_lines.append(line)
         i += 1
+
+    if new_lines and not new_lines[-1].endswith("\n"):
+        new_lines[-1] += "\n"
 
     added = []
     for name, u in updates.items():
